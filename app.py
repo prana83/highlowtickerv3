@@ -7,22 +7,41 @@ import asyncio
 from collections import deque
 import json
 import math
+import os
 import sys
 import time
 from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-import os, certifi
-os.environ.setdefault("SSL_CERT_FILE", certifi.where())
-os.environ.setdefault("REQUESTS_CA_BUNDLE", certifi.where())
+# Ensure the project venv is used even when VS Code or a shell launches the
+# script with the global interpreter.
+_ROOT = Path(__file__).resolve().parent
+_VENV_PYTHON = _ROOT / ".venv" / "Scripts" / "python.exe"
+if (
+    os.name == "nt"
+    and _VENV_PYTHON.exists()
+    and Path(sys.executable).resolve() != _VENV_PYTHON.resolve()
+    and os.environ.get("HIGHLOWTICKER_SKIP_VENV_REEXEC") != "1"
+):
+    os.environ["HIGHLOWTICKER_SKIP_VENV_REEXEC"] = "1"
+    os.execv(str(_VENV_PYTHON), [str(_VENV_PYTHON), __file__, *sys.argv[1:]])
+
+try:
+    import certifi
+except ImportError:
+    certifi = None
+else:
+    os.environ.setdefault("SSL_CERT_FILE", certifi.where())
+    os.environ.setdefault("REQUESTS_CA_BUNDLE", certifi.where())
 
 # Ensure project root and core are on path
-_ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(_ROOT))
 sys.path.insert(0, str(_ROOT / 'core'))
 
+from textual import events
 from textual.app import App, ComposeResult
+from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.widgets import DataTable, Static, Header, Footer, Button
 from textual.screen import Screen
@@ -39,6 +58,10 @@ RATE_TIMEFRAMES = ["20m", "5m", "1m", "30s"]
 HISTORY_POINTS = 48
 SIGNAL_LOG_LIMIT = 24
 EASTERN_TZ = ZoneInfo("America/New_York")
+NOISY_REGIMES = frozenset({"Chop", "Idle"})
+TREND_REGIMES = frozenset({"Bull Trend", "Bear Trend"})
+TRANSITION_REGIMES = frozenset({"Chop", "Idle", "Directional"})
+NOISE_LOG_DELAY_SECONDS = 8.0
 
 BROKER_DISPLAY = {
     BrokerType.YAHOO: "Yahoo",
@@ -109,7 +132,21 @@ def safe_ratio(numerator: float, denominator: float, default: float = 0.0) -> fl
     return safe_pct(numerator) / denominator
 
 
-def compute_signal_state(high_counts: dict, low_counts: dict, tracked_count: int = 0, volume_spike_count: int = 0) -> dict:
+def _is_signal_warmup(now: datetime | None = None) -> bool:
+    now = now or datetime.now(EASTERN_TZ)
+    if now.weekday() >= 5:
+        return False
+    minutes = now.hour * 60 + now.minute
+    return 9 * 60 + 30 <= minutes < 9 * 60 + 50
+
+
+def compute_signal_state(
+    high_counts: dict,
+    low_counts: dict,
+    tracked_count: int = 0,
+    volume_spike_count: int = 0,
+    now: datetime | None = None,
+) -> dict:
     def imbalance(tf: str) -> float:
         highs = int(high_counts.get(tf, 0) or 0)
         lows = int(low_counts.get(tf, 0) or 0)
@@ -122,9 +159,12 @@ def compute_signal_state(high_counts: dict, low_counts: dict, tracked_count: int
     imbalance_30s = imbalance("30s")
     impulse = imbalance_1m - imbalance_20m
     expansion_1m = int(high_counts.get("1m", 0) or 0) + int(low_counts.get("1m", 0) or 0)
+    expansion_5m = int(high_counts.get("5m", 0) or 0) + int(low_counts.get("5m", 0) or 0)
+    expansion_20m = int(high_counts.get("20m", 0) or 0) + int(low_counts.get("20m", 0) or 0)
     universe = max(int(tracked_count or 0), 1)
     expansion_rate = expansion_1m / universe
     volume_breadth = min(safe_ratio(volume_spike_count, universe), 1.0)
+    opening_warmup = _is_signal_warmup(now)
 
     score = (
         0.40 * imbalance_1m +
@@ -133,17 +173,54 @@ def compute_signal_state(high_counts: dict, low_counts: dict, tracked_count: int
         0.10 * (volume_breadth if imbalance_1m >= 0 else -volume_breadth)
     )
 
-    if expansion_1m < 3:
+    bull_trend_aligned = (
+        imbalance_20m >= 0.20 and
+        imbalance_5m >= 0.15 and
+        imbalance_1m >= 0.10
+    )
+    bear_trend_aligned = (
+        imbalance_20m <= -0.20 and
+        imbalance_5m <= -0.15 and
+        imbalance_1m <= -0.10
+    )
+    bull_reversal_aligned = (
+        imbalance_20m <= -0.20 and
+        imbalance_1m >= 0.35 and
+        imbalance_30s >= 0.20 and
+        impulse >= 0.45
+    )
+    bear_reversal_aligned = (
+        imbalance_20m >= 0.20 and
+        imbalance_1m <= -0.35 and
+        imbalance_30s <= -0.20 and
+        impulse <= -0.45
+    )
+    bull_directional = (
+        score >= 0.18 and
+        (
+            (imbalance_20m >= 0.10 and imbalance_5m >= 0.05) or
+            (imbalance_5m >= 0.10 and imbalance_1m >= 0.05)
+        )
+    )
+    bear_directional = (
+        score <= -0.18 and
+        (
+            (imbalance_20m <= -0.10 and imbalance_5m <= -0.05) or
+            (imbalance_5m <= -0.10 and imbalance_1m <= -0.05)
+        )
+    )
+
+    if expansion_1m < 5 or expansion_5m < 6:
         regime = "Idle"
-    elif score >= 0.35 and imbalance_20m >= 0:
+    elif not opening_warmup and expansion_20m >= 16 and expansion_5m >= 8 and score >= 0.30 and bull_trend_aligned:
         regime = "Bull Trend"
-    elif score <= -0.35 and imbalance_20m <= 0:
+    elif not opening_warmup and expansion_20m >= 16 and expansion_5m >= 8 and score <= -0.30 and bear_trend_aligned:
         regime = "Bear Trend"
-    elif impulse >= 0.30 and imbalance_30s > 0:
+    elif not opening_warmup and expansion_1m >= 6 and expansion_5m >= 6 and bull_reversal_aligned:
         regime = "Bull Reversal"
-    elif impulse <= -0.30 and imbalance_30s < 0:
+    elif not opening_warmup and expansion_1m >= 6 and expansion_5m >= 6 and bear_reversal_aligned:
         regime = "Bear Reversal"
-    elif abs(score) >= 0.20:
+    elif bull_directional or bear_directional:
         regime = "Directional"
     else:
         regime = "Chop"
@@ -157,8 +234,11 @@ def compute_signal_state(high_counts: dict, low_counts: dict, tracked_count: int
         "imbalance_30s": imbalance_30s,
         "impulse": impulse,
         "expansion_1m": expansion_1m,
+        "expansion_5m": expansion_5m,
+        "expansion_20m": expansion_20m,
         "expansion_rate": expansion_rate,
         "volume_breadth": volume_breadth,
+        "opening_warmup": opening_warmup,
         "ratio_1m": safe_ratio(high_counts.get("1m", 0) or 0, max(int(low_counts.get("1m", 0) or 0), 1), default=0.0),
     }
 
@@ -240,7 +320,8 @@ def render_history_chart(history: dict) -> str:
 
 def format_signal_log_entry(ts: float, signal: dict) -> str:
     stamp = datetime.fromtimestamp(ts, EASTERN_TZ).strftime("%H:%M:%S")
-    return f"{stamp}  {signal['regime']}  {signal['score']:+.2f}"
+    label = signal.get("event") or signal.get("regime") or "Unknown"
+    return f"{stamp}  {label}  {signal['score']:+.2f}"
 
 
 def render_signal_history(entries) -> str:
@@ -349,6 +430,12 @@ class HighLowTUI(App):
         border: solid cyan;
         margin: 0 0 0 1;
     }
+    #signal-history-scroll {
+        height: 1fr;
+    }
+    #signal-history {
+        height: auto;
+    }
     #watchlist-box {
         width: 40;
         height: 1fr;
@@ -379,10 +466,10 @@ class HighLowTUI(App):
     """
 
     BINDINGS = [
-        ("s", "settings", "Settings"),
-        ("q", "quit", "Quit"),
-        ("b", "cycle_broker", "Broker"),
-        ("d", "disconnect_broker", "Disconnect"),
+        Binding("s", "settings", "Settings", priority=True),
+        Binding("q", "quit", "Quit", priority=True),
+        Binding("b", "cycle_broker", "Broker", priority=True),
+        Binding("d", "disconnect_broker", "Disconnect", priority=True),
     ]
 
     def __init__(
@@ -409,6 +496,9 @@ class HighLowTUI(App):
         }
         self.signal_history = deque(maxlen=SIGNAL_LOG_LIMIT)
         self._last_logged_regime = None
+        self._dominant_trend_regime = None
+        self._pending_noise_regime = None
+        self._pending_noise_since = None
         self.week52_highs: set = set()
         self.week52_lows: set = set()
         self.volume_spikes: set = set()
@@ -428,6 +518,8 @@ class HighLowTUI(App):
         self._w_watchlist = None
         self._w_watchlist_header = None
         self._stream_task = None
+        self._signal_emitter_task = None
+        self._command_lock = asyncio.Lock()
         self._start_time = time.time()
         self._last_refresh_time = 0.0  # throttle UI refreshes
         self._MIN_REFRESH_INTERVAL = 0.25  # seconds — cap at 4 fps
@@ -451,7 +543,8 @@ class HighLowTUI(App):
                         yield Static("Session new highs", id="highs-label")
                         yield DataTable(id="highs-table", cursor_type="row", zebra_stripes=True)
                     with Vertical(id="signal-history-box"):
-                        yield Static("", id="signal-history")
+                        with VerticalScroll(id="signal-history-scroll"):
+                            yield Static("", id="signal-history")
             with Vertical(id="watchlist-box"):
                 yield Static("[bold magenta]Watchlist[/]", id="watchlist-header")
                 with VerticalScroll(id="watchlist-scroll"):
@@ -497,8 +590,23 @@ class HighLowTUI(App):
         self._w_watchlist.add_column("% Chg", width=7)
 
         if self._signal_emitter:
-            asyncio.create_task(self._signal_emitter.start())
+            self._signal_emitter_task = asyncio.create_task(self._signal_emitter.start())
         self._stream_task = asyncio.create_task(self._connect_and_stream())
+
+    async def on_key(self, event: events.Key) -> None:
+        """Honor app-wide hotkeys even while table widgets hold focus."""
+        if event.key == "q":
+            event.stop()
+            await self.action_quit()
+        elif event.key == "b":
+            event.stop()
+            await self.action_cycle_broker()
+        elif event.key == "d":
+            event.stop()
+            await self.action_disconnect_broker()
+        elif event.key == "s":
+            event.stop()
+            self.action_settings()
 
     async def _connect_and_stream(self) -> None:
         """Connect to the initial broker and start streaming."""
@@ -604,13 +712,61 @@ class HighLowTUI(App):
             self.count_history[tf]["highs"].append(int(high_counts.get(tf, 0) or 0))
             self.count_history[tf]["lows"].append(int(low_counts.get(tf, 0) or 0))
 
-    def _record_signal_change(self, signal: dict, ts: float | None = None) -> None:
+    def _resolve_signal_event(self, signal: dict, ts: float) -> str | None:
         regime = signal.get("regime")
-        if not regime or regime == self._last_logged_regime:
-            return
+        if not regime:
+            return None
+
+        if regime in TREND_REGIMES:
+            previous_trend = self._dominant_trend_regime
+            pending_noise = self._pending_noise_regime
+            pending_since = self._pending_noise_since
+            self._pending_noise_regime = None
+            self._pending_noise_since = None
+
+            if (
+                previous_trend == regime
+                and pending_noise in TRANSITION_REGIMES
+                and pending_since is not None
+                and (ts - pending_since) < NOISE_LOG_DELAY_SECONDS
+            ):
+                self._dominant_trend_regime = regime
+                return "Trend Resume"
+
+            if previous_trend == regime:
+                self._dominant_trend_regime = regime
+                return None
+
+            self._dominant_trend_regime = regime
+            return regime
+
+        if regime in TRANSITION_REGIMES:
+            if self._pending_noise_regime != regime:
+                self._pending_noise_regime = regime
+                self._pending_noise_since = ts
+                return None
+            if self._pending_noise_since is None:
+                self._pending_noise_since = ts
+                return None
+            if (ts - self._pending_noise_since) < NOISE_LOG_DELAY_SECONDS:
+                return None
+            return regime
+
+        self._pending_noise_regime = None
+        self._pending_noise_since = None
+        if regime in {"Bull Reversal", "Bear Reversal"}:
+            self._dominant_trend_regime = None
+        return regime
+
+    def _record_signal_change(self, signal: dict, ts: float | None = None) -> None:
         ts = ts or time.time()
-        self.signal_history.appendleft(format_signal_log_entry(ts, signal))
-        self._last_logged_regime = regime
+        event = self._resolve_signal_event(signal, ts)
+        if not event or event == self._last_logged_regime:
+            return
+        history_signal = dict(signal)
+        history_signal["event"] = event
+        self.signal_history.appendleft(format_signal_log_entry(ts, history_signal))
+        self._last_logged_regime = event
 
     @staticmethod
     def _render_rate_bars(high_counts: dict, low_counts: dict, width: int) -> str:
@@ -837,22 +993,7 @@ class HighLowTUI(App):
         save_highlight_config(config)
         self._refresh_ui()
 
-    async def action_cycle_broker(self) -> None:
-        """Cycle to the next broker in the list."""
-        current = self._broker_manager.active_broker
-        if current is None:
-            next_broker = self._initial_broker
-        else:
-            try:
-                idx = BROKER_CYCLE.index(current)
-                next_broker = BROKER_CYCLE[(idx + 1) % len(BROKER_CYCLE)]
-            except ValueError:
-                next_broker = BROKER_CYCLE[0]
-
-        await self._switch_to_broker(next_broker)
-
-    async def action_disconnect_broker(self) -> None:
-        """Disconnect from the current broker (data persisted)."""
+    async def _stop_stream_only(self) -> None:
         if self._stream_task and not self._stream_task.done():
             self._stream_task.cancel()
             try:
@@ -861,20 +1002,55 @@ class HighLowTUI(App):
                 pass
             self._stream_task = None
 
+    async def _stop_runtime(self) -> None:
+        await self._stop_stream_only()
         await self._broker_manager.disconnect()
-        self.connection_status = "disconnected"
-        self._refresh_status()
+
+        if self._signal_emitter:
+            await self._signal_emitter.stop()
+
+        if self._signal_emitter_task and not self._signal_emitter_task.done():
+            try:
+                await self._signal_emitter_task
+            except asyncio.CancelledError:
+                pass
+            self._signal_emitter_task = None
+
+    async def action_quit(self) -> None:
+        """Disconnect cleanly before exiting the TUI."""
+        async with self._command_lock:
+            self.connection_status = "disconnecting..."
+            self._refresh_status()
+            await self._stop_runtime()
+            self.exit()
+
+    async def action_cycle_broker(self) -> None:
+        """Cycle to the next broker in the list."""
+        async with self._command_lock:
+            current = self._broker_manager.active_broker
+            if current is None:
+                next_broker = self._initial_broker
+            else:
+                try:
+                    idx = BROKER_CYCLE.index(current)
+                    next_broker = BROKER_CYCLE[(idx + 1) % len(BROKER_CYCLE)]
+                except ValueError:
+                    next_broker = BROKER_CYCLE[0]
+
+            await self._switch_to_broker(next_broker)
+
+    async def action_disconnect_broker(self) -> None:
+        """Disconnect from the current broker (data persisted)."""
+        async with self._command_lock:
+            await self._stop_stream_only()
+            await self._broker_manager.disconnect()
+            self.connection_status = "disconnected"
+            self._refresh_status()
 
     async def _switch_to_broker(self, broker_type: BrokerType) -> None:
         """Switch broker: cancel stream → disconnect → reconnect → restart."""
         # Cancel active stream
-        if self._stream_task and not self._stream_task.done():
-            self._stream_task.cancel()
-            try:
-                await self._stream_task
-            except asyncio.CancelledError:
-                pass
-            self._stream_task = None
+        await self._stop_stream_only()
 
         self.connection_status = "switching..."
         self._refresh_status()

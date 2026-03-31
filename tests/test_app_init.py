@@ -89,6 +89,7 @@ def test_signal_state_detects_bear_trend():
         {"20m": 18, "5m": 9, "1m": 7, "30s": 5},
         tracked_count=100,
         volume_spike_count=6,
+        now=datetime(2026, 3, 23, 11, 0, tzinfo=ZoneInfo("America/New_York")),
     )
 
     assert signal["regime"] == "Bear Trend"
@@ -103,6 +104,7 @@ def test_signal_state_detects_bull_reversal():
         {"20m": 7, "5m": 2, "1m": 1, "30s": 0},
         tracked_count=100,
         volume_spike_count=2,
+        now=datetime(2026, 3, 23, 11, 0, tzinfo=ZoneInfo("America/New_York")),
     )
 
     assert signal["regime"] == "Bull Reversal"
